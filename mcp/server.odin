@@ -19,6 +19,10 @@ server_init :: proc(s: ^MCPServer, name: string, version: string) {
 	s.resources = make([dynamic]Resource_Def)
 	s.prompts   = make([dynamic]Prompt_Def)
 	s.max_message_bytes = DEFAULT_MAX_MESSAGE_BYTES
+	s.instructions = ""
+	s.supported_versions = nil
+	s.cache_ttl_ms = 0
+	s.cache_scope = .Private
 }
 
 // server_set_context stores a rawptr that is forwarded to every Context_*_Handler.
@@ -128,48 +132,76 @@ _extract_request :: proc(val: json.Value) -> (req: MCPRequest, ok: bool) {
 }
 
 @(private)
+_method_not_found_response :: proc(id: RPCID, method: string) -> string {
+	return build_error_response(id, ERR_METHOD_NOT_FOUND,
+		fmt.tprintf("method not found: %s", method), context.temp_allocator)
+}
+
+@(private)
 _dispatch :: proc(s: ^MCPServer, req: MCPRequest) -> (resp: string, has_resp: bool) {
 	is_notification := req.id == nil
+	resolution := _resolve_protocol(s, req)
+	if resolution.error_code != 0 {
+		if is_notification { return "", false }
+		if resolution.error_code == ERR_UNSUPPORTED_PROTOCOL_VERSION {
+			return _build_unsupported_protocol_version_response(s, req.id, resolution.requested_version), true
+		}
+		return build_error_response(req.id, resolution.error_code, resolution.error_message, context.temp_allocator), true
+	}
 
+	era := resolution.era
 	switch req.method {
+	case "server/discover":
+		if is_notification { return "", false }
+		if !resolution.has_modern_metadata {
+			return _method_not_found_response(req.id, req.method), true
+		}
+		return _handle_discover(s, req.id), true
+
 	case "initialize":
+		if is_notification { return "", false }
+		if resolution.has_modern_metadata {
+			return _method_not_found_response(req.id, req.method), true
+		}
 		return _handle_initialize(s, req.id), true
 
-	case "notifications/initialized", "initialized":
+	case "notifications/initialized", "initialized", "notifications/cancelled":
 		return "", false
 
 	case "ping":
 		if is_notification { return "", false }
+		if era == .Modern {
+			return _method_not_found_response(req.id, req.method), true
+		}
 		return build_success_response(req.id, `{}`, context.temp_allocator), true
 
 	case "tools/list":
 		if is_notification { return "", false }
-		return _handle_tools_list(s, req.id), true
+		return _handle_tools_list(s, req.id, era), true
 
 	case "tools/call":
 		if is_notification { return "", false }
-		return _handle_tools_call(s, req.id, req.params), true
+		return _handle_tools_call(s, req.id, req.params, era), true
 
 	case "resources/list":
 		if is_notification { return "", false }
-		return _handle_resources_list(s, req.id), true
+		return _handle_resources_list(s, req.id, era), true
 
 	case "resources/read":
 		if is_notification { return "", false }
-		return _handle_resources_read(s, req.id, req.params), true
+		return _handle_resources_read(s, req.id, req.params, era), true
 
 	case "prompts/list":
 		if is_notification { return "", false }
-		return _handle_prompts_list(s, req.id), true
+		return _handle_prompts_list(s, req.id, era), true
 
 	case "prompts/get":
 		if is_notification { return "", false }
-		return _handle_prompts_get(s, req.id, req.params), true
+		return _handle_prompts_get(s, req.id, req.params, era), true
 
 	case:
 		if is_notification { return "", false }
-		return build_error_response(req.id, ERR_METHOD_NOT_FOUND,
-			fmt.tprintf("method not found: %s", req.method), context.temp_allocator), true
+		return _method_not_found_response(req.id, req.method), true
 	}
 }
 
@@ -178,14 +210,9 @@ _handle_initialize :: proc(s: ^MCPServer, id: RPCID) -> string {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, `{"protocolVersion":"`)
 	strings.write_string(&b, MCP_PROTOCOL_VERSION)
-	strings.write_string(&b, `","capabilities":{"tools":{}`)
-	if len(s.resources) > 0 {
-		strings.write_string(&b, `,"resources":{}`)
-	}
-	if len(s.prompts) > 0 {
-		strings.write_string(&b, `,"prompts":{}`)
-	}
-	strings.write_string(&b, `},"serverInfo":{"name":`)
+	strings.write_string(&b, `","capabilities":`)
+	_write_capabilities(&b, s)
+	strings.write_string(&b, `,"serverInfo":{"name":`)
 	json_escape_string(&b, s.name)
 	strings.write_string(&b, `,"version":`)
 	json_escape_string(&b, s.version)
@@ -194,7 +221,7 @@ _handle_initialize :: proc(s: ^MCPServer, id: RPCID) -> string {
 }
 
 @(private)
-_handle_tools_list :: proc(s: ^MCPServer, id: RPCID) -> string {
+_handle_tools_list :: proc(s: ^MCPServer, id: RPCID, era: Protocol_Era) -> string {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, `{"tools":[`)
 	for tool, i in s.tools {
@@ -211,11 +238,11 @@ _handle_tools_list :: proc(s: ^MCPServer, id: RPCID) -> string {
 		strings.write_byte(&b, '}')
 	}
 	strings.write_string(&b, `]}`)
-	return build_success_response(id, strings.to_string(b), context.temp_allocator)
+	return _build_success_response(s, id, strings.to_string(b), era, true)
 }
 
 @(private)
-_handle_tools_call :: proc(s: ^MCPServer, id: RPCID, params: json.Value) -> string {
+_handle_tools_call :: proc(s: ^MCPServer, id: RPCID, params: json.Value, era: Protocol_Era) -> string {
 	params_obj, is_obj := params.(json.Object)
 	if !is_obj {
 		return build_error_response(id, ERR_INVALID_PARAMS, "params must be an object", context.temp_allocator)
@@ -261,7 +288,7 @@ _handle_tools_call :: proc(s: ^MCPServer, id: RPCID, params: json.Value) -> stri
 			s.middleware.after_tool(s.user_context, tool.defn.name, &result, elapsed_ms)
 		}
 
-		return build_tool_result_from(id, result, context.temp_allocator)
+		return _build_tool_result_response(s, id, result, era)
 	}
 
 	return build_error_response(id, ERR_METHOD_NOT_FOUND,
@@ -269,7 +296,7 @@ _handle_tools_call :: proc(s: ^MCPServer, id: RPCID, params: json.Value) -> stri
 }
 
 @(private)
-_handle_resources_list :: proc(s: ^MCPServer, id: RPCID) -> string {
+_handle_resources_list :: proc(s: ^MCPServer, id: RPCID, era: Protocol_Era) -> string {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, `{"resources":[`)
 	for res, i in s.resources {
@@ -289,11 +316,11 @@ _handle_resources_list :: proc(s: ^MCPServer, id: RPCID) -> string {
 		strings.write_byte(&b, '}')
 	}
 	strings.write_string(&b, `]}`)
-	return build_success_response(id, strings.to_string(b), context.temp_allocator)
+	return _build_success_response(s, id, strings.to_string(b), era, true)
 }
 
 @(private)
-_handle_resources_read :: proc(s: ^MCPServer, id: RPCID, params: json.Value) -> string {
+_handle_resources_read :: proc(s: ^MCPServer, id: RPCID, params: json.Value, era: Protocol_Era) -> string {
 	params_obj, is_obj := params.(json.Object)
 	if !is_obj {
 		return build_error_response(id, ERR_INVALID_PARAMS, "params must be an object", context.temp_allocator)
@@ -334,7 +361,7 @@ _handle_resources_read :: proc(s: ^MCPServer, id: RPCID, params: json.Value) -> 
 		strings.write_string(&b, `,"text":`)
 		json_escape_string(&b, rr.content)
 		strings.write_string(&b, `}]}`)
-		return build_success_response(id, strings.to_string(b), context.temp_allocator)
+		return _build_success_response(s, id, strings.to_string(b), era, true)
 	}
 
 	return build_error_response(id, ERR_METHOD_NOT_FOUND,
@@ -342,7 +369,7 @@ _handle_resources_read :: proc(s: ^MCPServer, id: RPCID, params: json.Value) -> 
 }
 
 @(private)
-_handle_prompts_list :: proc(s: ^MCPServer, id: RPCID) -> string {
+_handle_prompts_list :: proc(s: ^MCPServer, id: RPCID, era: Protocol_Era) -> string {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, `{"prompts":[`)
 	for p, i in s.prompts {
@@ -372,11 +399,11 @@ _handle_prompts_list :: proc(s: ^MCPServer, id: RPCID) -> string {
 		strings.write_byte(&b, '}')
 	}
 	strings.write_string(&b, `]}`)
-	return build_success_response(id, strings.to_string(b), context.temp_allocator)
+	return _build_success_response(s, id, strings.to_string(b), era, true)
 }
 
 @(private)
-_handle_prompts_get :: proc(s: ^MCPServer, id: RPCID, params: json.Value) -> string {
+_handle_prompts_get :: proc(s: ^MCPServer, id: RPCID, params: json.Value, era: Protocol_Era) -> string {
 	params_obj, is_obj := params.(json.Object)
 	if !is_obj {
 		return build_error_response(id, ERR_INVALID_PARAMS, "params must be an object", context.temp_allocator)
@@ -430,7 +457,7 @@ _handle_prompts_get :: proc(s: ^MCPServer, id: RPCID, params: json.Value) -> str
 			strings.write_string(&b, `}}`)
 		}
 		strings.write_string(&b, `]}`)
-		return build_success_response(id, strings.to_string(b), context.temp_allocator)
+		return _build_success_response(s, id, strings.to_string(b), era, false)
 	}
 
 	return build_error_response(id, ERR_METHOD_NOT_FOUND,

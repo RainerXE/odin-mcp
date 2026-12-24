@@ -86,13 +86,26 @@ build_error_response :: proc(id: RPCID, code: int, message: string, allocator: r
 	return strings.to_string(b)
 }
 
-// build_tool_result_from builds a MCP CallToolResult JSON-RPC response from a Tool_Result.
-// Handles multiple content items and maps error_kind to an RPC error code when is_error=true.
-build_tool_result_from :: proc(id: RPCID, result: Tool_Result, allocator: runtime.Allocator) -> string {
+// build_error_response_with_data builds a JSON-RPC 2.0 error envelope with a
+// pre-serialized JSON data fragment.
+build_error_response_with_data :: proc(id: RPCID, code: int, message: string, data: string, allocator: runtime.Allocator) -> string {
 	b := strings.builder_make(allocator)
 	strings.write_string(&b, `{"jsonrpc":"2.0","id":`)
 	rpcid_to_json(&b, id)
-	strings.write_string(&b, `,"result":{"content":[`)
+	strings.write_string(&b, `,"error":{"code":`)
+	fmt.sbprint(&b, code)
+	strings.write_string(&b, `,"message":`)
+	json_escape_string(&b, message)
+	strings.write_string(&b, `,"data":`)
+	strings.write_string(&b, data)
+	strings.write_string(&b, `}}`)
+	return strings.to_string(b)
+}
+
+@(private)
+_tool_result_fragment :: proc(result: Tool_Result, allocator: runtime.Allocator) -> string {
+	b := strings.builder_make(allocator)
+	strings.write_string(&b, `{"content":[`)
 	for item, i in result.content {
 		if i > 0 { strings.write_byte(&b, ',') }
 		strings.write_string(&b, `{"type":"text","text":`)
@@ -101,6 +114,12 @@ build_tool_result_from :: proc(id: RPCID, result: Tool_Result, allocator: runtim
 	}
 	strings.write_string(&b, `],"isError":`)
 	strings.write_string(&b, "true" if result.is_error else "false")
-	strings.write_string(&b, `}}`)
+	strings.write_byte(&b, '}')
 	return strings.to_string(b)
+}
+
+// build_tool_result_from builds a MCP CallToolResult JSON-RPC response from a Tool_Result.
+// Handles multiple content items and maps error_kind to an RPC error code when is_error=true.
+build_tool_result_from :: proc(id: RPCID, result: Tool_Result, allocator: runtime.Allocator) -> string {
+	return build_success_response(id, _tool_result_fragment(result, allocator), allocator)
 }

@@ -151,10 +151,58 @@ Long-lived data (a database handle, cached config, etc.) should be allocated bef
 
 ## Protocol
 
-Implements MCP `2025-11-25` over stdio. Each JSON-RPC message is UTF-8 JSON on
-one line followed by `\n`, as required by the MCP stdio transport. The server
-accepts `notifications/initialized` and keeps the older `initialized` spelling
-temporarily for compatibility.
+The library supports both MCP protocol generations over the same stdio server:
+
+| Feature | Legacy `2025-11-25` | Modern `2026-07-28` |
+| --- | --- | --- |
+| Opening | `initialize` | `server/discover` |
+| Version | Legacy handshake | Per request in `params._meta` |
+| Successful result | Existing wire format | `resultType: "complete"` |
+| Cache hints | Not added | `ttlMs` and `cacheScope` on cacheable results |
+| `ping` | Supported | Removed by the modern specification |
+
+Modern requests carry these reserved fields in `params._meta`:
+
+```json
+{
+  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+  "io.modelcontextprotocol/clientInfo": { "name": "client", "version": "1.0" },
+  "io.modelcontextprotocol/clientCapabilities": {}
+}
+```
+
+`protocolVersion` and `clientCapabilities` are required. `clientInfo` is
+optional, but when present it must contain string `name` and `version` fields.
+Malformed metadata returns `-32602`; an unsupported version returns `-32022`
+with `data.supported` and `data.requested`. Metadata-free requests and legacy
+extension metadata such as `progressToken` retain legacy semantics. Protocol
+selection is per request, so discovery followed by a legacy `initialize` and
+then modern requests works without a process-wide era switch.
+
+`server/discover` returns `supportedVersions`, `capabilities`, server identity
+in `_meta['io.modelcontextprotocol/serverInfo']`, optional `instructions`, and
+cache hints. Modern cacheable operations are `server/discover`, `tools/list`,
+`resources/list`, `resources/read`, and `prompts/list`. Tool calls and prompt
+gets receive `resultType` but no cache hints. Defaults are `ttlMs = 0` and
+`cacheScope = "private"`; hosts can opt into other values per server:
+
+```odin
+s.instructions = "Use the registered tools for Odin analysis."
+s.cache_ttl_ms = 60_000
+s.cache_scope = .Public       // use only for non-user-specific catalogues
+// s.supported_versions = []string{"2026-07-28", "2025-11-25"}
+```
+
+The optional `supported_versions` slice and `instructions` string are borrowed
+configuration and must remain valid while the server is in use. Nil or empty
+`supported_versions` selects the default modern + legacy pair. Lists retain
+registration order. `notifications/cancelled` is recognized without a response;
+cooperative cancellation and progress delivery are planned for the execution
+control PR.
+
+Each JSON-RPC message is UTF-8 JSON on one line followed by `\n`, as required by
+the MCP stdio transport. The server accepts `notifications/initialized` and
+keeps the older `initialized` spelling temporarily for compatibility.
 
 Robustness limits:
 
@@ -165,9 +213,18 @@ Robustness limits:
 - Blank and whitespace-only lines are skipped.
 - Fractional JSON-RPC number ids are echoed back unchanged (never truncated).
 
-Supported methods: `initialize`, `notifications/initialized`, `ping`,
+Supported methods are `initialize` (legacy), `server/discover` (modern),
+`notifications/initialized`, `notifications/cancelled`, `ping` (legacy),
 `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`,
 and `prompts/get`.
+
+Run the protocol checks with:
+
+```sh
+odin test mcp
+python3 tests/stdio_smoke.py build/example
+python3 tests/protocol_transcripts.py build/example
+```
 
 ---
 

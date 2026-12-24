@@ -18,6 +18,7 @@ server_init :: proc(s: ^MCPServer, name: string, version: string) {
 	s.tools     = make([dynamic]Tool)
 	s.resources = make([dynamic]Resource_Def)
 	s.prompts   = make([dynamic]Prompt_Def)
+	s.max_message_bytes = DEFAULT_MAX_MESSAGE_BYTES
 }
 
 // server_set_context stores a rawptr that is forwarded to every Context_*_Handler.
@@ -53,8 +54,24 @@ server_run :: proc(s: ^MCPServer) {
 	for {
 		defer free_all(context.temp_allocator)
 
-		raw, ok := read_message(&reader, context.temp_allocator)
-		if !ok {
+		max_bytes := s.max_message_bytes
+		if max_bytes <= 0 {
+			max_bytes = DEFAULT_MAX_MESSAGE_BYTES
+		}
+		raw, status := read_message_bounded(&reader, context.temp_allocator, max_bytes)
+		switch status {
+		case .Ok:
+			// continue dispatch below
+		case .Empty:
+			continue
+		case .Too_Large:
+			write_string_message(build_error_response({}, ERR_INVALID_REQUEST,
+				"message exceeds maximum size", context.temp_allocator))
+			continue
+		case .Eof, .Error:
+			break
+		}
+		if status != .Ok {
 			break
 		}
 
@@ -79,7 +96,7 @@ server_run :: proc(s: ^MCPServer) {
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
-@(private="file")
+@(private)
 _extract_request :: proc(val: json.Value) -> (req: MCPRequest, ok: bool) {
 	obj, is_obj := val.(json.Object)
 	if !is_obj { return {}, false }
@@ -100,7 +117,7 @@ _extract_request :: proc(val: json.Value) -> (req: MCPRequest, ok: bool) {
 	if id_val, has_id := obj["id"]; has_id {
 		switch v in id_val {
 		case json.Integer: req.id = i64(v)
-		case json.Float:   req.id = i64(v)
+		case json.Float:   req.id = f64(v)
 		case json.String:  req.id = string(v)
 		case json.Null, json.Boolean, json.Array, json.Object:
 			return {}, false
@@ -110,7 +127,7 @@ _extract_request :: proc(val: json.Value) -> (req: MCPRequest, ok: bool) {
 	return req, true
 }
 
-@(private="file")
+@(private)
 _dispatch :: proc(s: ^MCPServer, req: MCPRequest) -> (resp: string, has_resp: bool) {
 	is_notification := req.id == nil
 
@@ -156,7 +173,7 @@ _dispatch :: proc(s: ^MCPServer, req: MCPRequest) -> (resp: string, has_resp: bo
 	}
 }
 
-@(private="file")
+@(private)
 _handle_initialize :: proc(s: ^MCPServer, id: RPCID) -> string {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, `{"protocolVersion":"`)
@@ -176,7 +193,7 @@ _handle_initialize :: proc(s: ^MCPServer, id: RPCID) -> string {
 	return build_success_response(id, strings.to_string(b), context.temp_allocator)
 }
 
-@(private="file")
+@(private)
 _handle_tools_list :: proc(s: ^MCPServer, id: RPCID) -> string {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, `{"tools":[`)
@@ -197,7 +214,7 @@ _handle_tools_list :: proc(s: ^MCPServer, id: RPCID) -> string {
 	return build_success_response(id, strings.to_string(b), context.temp_allocator)
 }
 
-@(private="file")
+@(private)
 _handle_tools_call :: proc(s: ^MCPServer, id: RPCID, params: json.Value) -> string {
 	params_obj, is_obj := params.(json.Object)
 	if !is_obj {
@@ -251,7 +268,7 @@ _handle_tools_call :: proc(s: ^MCPServer, id: RPCID, params: json.Value) -> stri
 		fmt.tprintf("unknown tool: %s", tool_name), context.temp_allocator)
 }
 
-@(private="file")
+@(private)
 _handle_resources_list :: proc(s: ^MCPServer, id: RPCID) -> string {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, `{"resources":[`)
@@ -275,7 +292,7 @@ _handle_resources_list :: proc(s: ^MCPServer, id: RPCID) -> string {
 	return build_success_response(id, strings.to_string(b), context.temp_allocator)
 }
 
-@(private="file")
+@(private)
 _handle_resources_read :: proc(s: ^MCPServer, id: RPCID, params: json.Value) -> string {
 	params_obj, is_obj := params.(json.Object)
 	if !is_obj {
@@ -324,7 +341,7 @@ _handle_resources_read :: proc(s: ^MCPServer, id: RPCID, params: json.Value) -> 
 		fmt.tprintf("unknown resource: %s", uri), context.temp_allocator)
 }
 
-@(private="file")
+@(private)
 _handle_prompts_list :: proc(s: ^MCPServer, id: RPCID) -> string {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, `{"prompts":[`)
@@ -358,7 +375,7 @@ _handle_prompts_list :: proc(s: ^MCPServer, id: RPCID) -> string {
 	return build_success_response(id, strings.to_string(b), context.temp_allocator)
 }
 
-@(private="file")
+@(private)
 _handle_prompts_get :: proc(s: ^MCPServer, id: RPCID, params: json.Value) -> string {
 	params_obj, is_obj := params.(json.Object)
 	if !is_obj {

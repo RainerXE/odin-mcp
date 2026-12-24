@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ODIN_RELEASE: dev-2026-11
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: laytan/setup-odin@v2
+        with:
+          release: ${{ env.ODIN_RELEASE }}
+
+      - name: Unit tests
+        run: odin test mcp
+
+      - name: Check mcp package
+        run: odin check mcp -no-entry-point
+
+      - name: Check deprecated root package
+        run: odin check . -no-entry-point
+
+      - name: Build stdio example
+        run: |
+          mkdir -p build
+          odin build examples/01_basic_stdio -out:build/example
+
+      - name: Stdio smoke test
+        run: python3 tests/stdio_smoke.py build/example

@@ -4,7 +4,13 @@ package mcp
 import "core:encoding/json"
 
 // ── JSON-RPC 2.0 ID ───────────────────────────────────────────────────────────
-RPCID :: union { i64, string }
+// Number ids keep integers and fractional values distinct; never coerce a
+// fractional id to an integer.
+RPCID :: union { i64, f64, string }
+
+// Maximum length of one newline-delimited stdio message, excluding the line
+// terminator. Used when MCPServer.max_message_bytes is not set.
+DEFAULT_MAX_MESSAGE_BYTES :: 4 * 1024 * 1024
 
 // ── Incoming message ──────────────────────────────────────────────────────────
 MCPRequest :: struct {
@@ -43,4 +49,8 @@ MCPServer :: struct {
 
     // validation — when true, required fields are checked before dispatch.
     validate_input: bool,
+
+    // max_message_bytes bounds the raw byte length of one stdio message.
+    // Zero (the value set by server_init) means DEFAULT_MAX_MESSAGE_BYTES.
+    max_message_bytes: int,
 }

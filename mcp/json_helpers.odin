@@ -55,6 +55,7 @@ json_write_compact_fragment :: proc(b: ^strings.Builder, fragment: string) -> bo
 rpcid_to_json :: proc(b: ^strings.Builder, id: RPCID) {
 	switch v in id {
 	case i64:    fmt.sbprint(b, v)
+	case f64:    fmt.sbprint(b, v)
 	case string: json_escape_string(b, v)
 	case:        strings.write_string(b, "null")
 	}

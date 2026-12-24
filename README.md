@@ -4,6 +4,8 @@ A minimal, dependency-free [Model Context Protocol](https://modelcontextprotocol
 
 Lets any Odin program expose tools, resources, and prompts to Claude Code, Claude Desktop, and other MCP clients over stdio in fewer than 40 lines of code.
 
+> **Package layout:** import `mcp/`. The `.odin` files in the repository root are the deprecated v1 package and will be removed in a future breaking release.
+
 ---
 
 ## Quick start
@@ -36,7 +38,13 @@ main :: proc() {
 }
 ```
 
-Register in `~/.claude/mcp_servers.json`:
+Register the server with Claude Code:
+
+```sh
+claude mcp add my-server -- /path/to/my_server
+```
+
+Or add it manually to `~/.claude.json` (user scope) or `.mcp.json` (project scope):
 
 ```json
 {
@@ -147,6 +155,15 @@ Implements MCP `2025-11-25` over stdio. Each JSON-RPC message is UTF-8 JSON on
 one line followed by `\n`, as required by the MCP stdio transport. The server
 accepts `notifications/initialized` and keeps the older `initialized` spelling
 temporarily for compatibility.
+
+Robustness limits:
+
+- One message may be at most `MCPServer.max_message_bytes` bytes (default
+  `DEFAULT_MAX_MESSAGE_BYTES` = 4 MiB). Longer lines are discarded up to the
+  next newline and answered with a JSON-RPC `-32600` error; the server keeps
+  running.
+- Blank and whitespace-only lines are skipped.
+- Fractional JSON-RPC number ids are echoed back unchanged (never truncated).
 
 Supported methods: `initialize`, `notifications/initialized`, `ping`,
 `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`,

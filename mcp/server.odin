@@ -2,10 +2,8 @@
 // Call server_init, register tools/resources/prompts, then server_run (blocks on stdin).
 package mcp
 
-import "core:bufio"
 import "core:encoding/json"
 import "core:fmt"
-import "core:os"
 import "core:strings"
 import "core:time"
 
@@ -15,6 +13,7 @@ BUFIO_SIZE :: 64 * 1024
 server_init :: proc(s: ^MCPServer, name: string, version: string) {
 	s.name      = name
 	s.version   = version
+	s.title     = ""
 	s.tools     = make([dynamic]Tool)
 	s.resources = make([dynamic]Resource_Def)
 	s.prompts   = make([dynamic]Prompt_Def)
@@ -23,6 +22,10 @@ server_init :: proc(s: ^MCPServer, name: string, version: string) {
 	s.supported_versions = nil
 	s.cache_ttl_ms = 0
 	s.cache_scope = .Private
+	s.allocator = context.allocator
+	s.arena = {}
+	s.owns_config = false
+	s.observer = nil
 }
 
 // server_set_context stores a rawptr that is forwarded to every Context_*_Handler.
@@ -45,57 +48,10 @@ server_register_prompt :: proc(s: ^MCPServer, p: Prompt_Def) {
 	append(&s.prompts, p)
 }
 
-// server_run enters the read/dispatch/write loop.
+// server_run is the deprecated compatibility wrapper for serve_stdio.
 // Blocks until stdin EOF or unrecoverable I/O error.
 server_run :: proc(s: ^MCPServer) {
-	buf := make([]u8, BUFIO_SIZE)
-	defer delete(buf)
-
-	reader: bufio.Reader
-	bufio.reader_init_with_buf(&reader, os.to_reader(os.stdin), buf)
-	defer bufio.reader_destroy(&reader)
-
-	for {
-		defer free_all(context.temp_allocator)
-
-		max_bytes := s.max_message_bytes
-		if max_bytes <= 0 {
-			max_bytes = DEFAULT_MAX_MESSAGE_BYTES
-		}
-		raw, status := read_message_bounded(&reader, context.temp_allocator, max_bytes)
-		switch status {
-		case .Ok:
-			// continue dispatch below
-		case .Empty:
-			continue
-		case .Too_Large:
-			write_string_message(build_error_response({}, ERR_INVALID_REQUEST,
-				"message exceeds maximum size", context.temp_allocator))
-			continue
-		case .Eof, .Error:
-			break
-		}
-		if status != .Ok {
-			break
-		}
-
-		val, parse_err := json.parse(raw, allocator = context.temp_allocator)
-		if parse_err != nil {
-			write_string_message(build_error_response({}, ERR_PARSE_ERROR, "JSON parse error", context.temp_allocator))
-			continue
-		}
-
-		req, extract_ok := _extract_request(val)
-		if !extract_ok {
-			write_string_message(build_error_response({}, ERR_INVALID_REQUEST, "invalid JSON-RPC request", context.temp_allocator))
-			continue
-		}
-
-		resp, has_resp := _dispatch(s, req)
-		if has_resp {
-			write_string_message(resp)
-		}
-	}
+	serve_stdio(s)
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
@@ -138,8 +94,14 @@ _method_not_found_response :: proc(id: RPCID, method: string) -> string {
 }
 
 @(private)
-_dispatch :: proc(s: ^MCPServer, req: MCPRequest) -> (resp: string, has_resp: bool) {
+_dispatch_with_context :: proc(s: ^MCPServer, req: MCPRequest, ctx: ^Request_Context) -> (resp: string, has_resp: bool) {
+	defer {
+		if has_resp { _observer_response(s, ctx, resp) }
+	}
+
 	is_notification := req.id == nil
+	ctx.request_id = req.id
+	if ctx.server_user_data == nil { ctx.server_user_data = s.user_context }
 	resolution := _resolve_protocol(s, req)
 	if resolution.error_code != 0 {
 		if is_notification { return "", false }
@@ -149,6 +111,12 @@ _dispatch :: proc(s: ^MCPServer, req: MCPRequest) -> (resp: string, has_resp: bo
 		return build_error_response(req.id, resolution.error_code, resolution.error_message, context.temp_allocator), true
 	}
 
+	params := _handler_number_values(req.params, ctx.allocator)
+
+	ctx.protocol = resolution.era
+	ctx.protocol_version = resolution.version
+	ctx.meta = _extract_request_meta(req)
+	_observer_request(s, ctx, req.method, ctx.raw_request, validated = true)
 	era := resolution.era
 	switch req.method {
 	case "server/discover":
@@ -165,7 +133,11 @@ _dispatch :: proc(s: ^MCPServer, req: MCPRequest) -> (resp: string, has_resp: bo
 		}
 		return _handle_initialize(s, req.id), true
 
-	case "notifications/initialized", "initialized", "notifications/cancelled":
+	case "notifications/initialized", "initialized":
+		return "", false
+
+	case "notifications/cancelled":
+		_observer_cancelled(s, ctx, ctx.raw_request)
 		return "", false
 
 	case "ping":
@@ -181,7 +153,7 @@ _dispatch :: proc(s: ^MCPServer, req: MCPRequest) -> (resp: string, has_resp: bo
 
 	case "tools/call":
 		if is_notification { return "", false }
-		return _handle_tools_call(s, req.id, req.params, era), true
+		return _handle_tools_call(s, req.id, params, era, ctx), true
 
 	case "resources/list":
 		if is_notification { return "", false }
@@ -189,7 +161,7 @@ _dispatch :: proc(s: ^MCPServer, req: MCPRequest) -> (resp: string, has_resp: bo
 
 	case "resources/read":
 		if is_notification { return "", false }
-		return _handle_resources_read(s, req.id, req.params, era), true
+		return _handle_resources_read(s, req.id, params, era, ctx), true
 
 	case "prompts/list":
 		if is_notification { return "", false }
@@ -197,7 +169,7 @@ _dispatch :: proc(s: ^MCPServer, req: MCPRequest) -> (resp: string, has_resp: bo
 
 	case "prompts/get":
 		if is_notification { return "", false }
-		return _handle_prompts_get(s, req.id, req.params, era), true
+		return _handle_prompts_get(s, req.id, params, era, ctx), true
 
 	case:
 		if is_notification { return "", false }
@@ -214,6 +186,10 @@ _handle_initialize :: proc(s: ^MCPServer, id: RPCID) -> string {
 	_write_capabilities(&b, s)
 	strings.write_string(&b, `,"serverInfo":{"name":`)
 	json_escape_string(&b, s.name)
+	if s.title != "" {
+		strings.write_string(&b, `,"title":`)
+		json_escape_string(&b, s.title)
+	}
 	strings.write_string(&b, `,"version":`)
 	json_escape_string(&b, s.version)
 	strings.write_string(&b, `}}`)
@@ -226,35 +202,26 @@ _handle_tools_list :: proc(s: ^MCPServer, id: RPCID, era: Protocol_Era) -> strin
 	strings.write_string(&b, `{"tools":[`)
 	for tool, i in s.tools {
 		if i > 0 { strings.write_byte(&b, ',') }
-		strings.write_string(&b, `{"name":`)
-		json_escape_string(&b, tool.defn.name)
-		strings.write_string(&b, `,"description":`)
-		json_escape_string(&b, tool.defn.description)
-		strings.write_string(&b, `,"inputSchema":`)
-		if !json_write_compact_fragment(&b, tool.defn.input_schema) {
-			// A malformed registration must not corrupt the entire stdio frame.
-			strings.write_string(&b, `{}`)
-		}
-		strings.write_byte(&b, '}')
+		_write_tool_definition(&b, tool.defn)
 	}
 	strings.write_string(&b, `]}`)
 	return _build_success_response(s, id, strings.to_string(b), era, true)
 }
 
 @(private)
-_handle_tools_call :: proc(s: ^MCPServer, id: RPCID, params: json.Value, era: Protocol_Era) -> string {
+_handle_tools_call :: proc(s: ^MCPServer, id: RPCID, params: json.Value, era: Protocol_Era, ctx: ^Request_Context) -> string {
 	params_obj, is_obj := params.(json.Object)
 	if !is_obj {
-		return build_error_response(id, ERR_INVALID_PARAMS, "params must be an object", context.temp_allocator)
+		return build_error_response(id, ERR_INVALID_PARAMS, "params must be an object", ctx.allocator)
 	}
 
 	name_val, has_name := params_obj["name"]
 	if !has_name {
-		return build_error_response(id, ERR_INVALID_PARAMS, "missing 'name' in params", context.temp_allocator)
+		return build_error_response(id, ERR_INVALID_PARAMS, "missing 'name' in params", ctx.allocator)
 	}
 	tool_name, is_str := name_val.(json.String)
 	if !is_str {
-		return build_error_response(id, ERR_INVALID_PARAMS, "'name' must be a string", context.temp_allocator)
+		return build_error_response(id, ERR_INVALID_PARAMS, "'name' must be a string", ctx.allocator)
 	}
 
 	arguments: json.Value = json.Null{}
@@ -265,34 +232,45 @@ _handle_tools_call :: proc(s: ^MCPServer, id: RPCID, params: json.Value, era: Pr
 	for tool in s.tools {
 		if tool.defn.name != string(tool_name) { continue }
 
-		// Before-hook
 		if s.middleware.before_tool != nil {
-			hr := s.middleware.before_tool(s.user_context, tool.defn.name)
+			hr := s.middleware.before_tool(ctx.server_user_data, tool.defn.name)
 			if hr == .Abort {
-				return build_error_response(id, ERR_INTERNAL_ERROR, "request aborted by middleware", context.temp_allocator)
+				return build_error_response(id, ERR_INTERNAL_ERROR, "request aborted by middleware", ctx.allocator)
 			}
 		}
 
-		// Dispatch to context or simple handler.
+		ctx.tool_user_data = tool.user_data
+		if failure, failed := _validate_tool_input(s, tool, arguments, ctx.allocator); failed {
+			_observer_error(s, ctx, ERR_INVALID_PARAMS, failure.error_message, ctx.raw_request)
+			ctx.tool_user_data = nil
+			return _build_tool_result_response(s, id, failure, era)
+		}
+		_observer_tool(s, ctx, tool.defn.name, 0, false, ctx.raw_request, start = true)
 		start := time.now()
 		result: Tool_Result
-		if tool.context_handler != nil {
-			result = tool.context_handler(s.user_context, arguments, context.temp_allocator)
+		if tool.request_handler != nil {
+			result = tool.request_handler(ctx, arguments)
+		} else if tool.context_handler != nil {
+			result = tool.context_handler(ctx.server_user_data, arguments, ctx.allocator)
 		} else {
-			result = tool.simple_handler(arguments, context.temp_allocator)
+			result = tool.simple_handler(arguments, ctx.allocator)
 		}
 		elapsed_ms := int(time.duration_milliseconds(time.since(start)))
 
-		// After-hook
 		if s.middleware.after_tool != nil {
-			s.middleware.after_tool(s.user_context, tool.defn.name, &result, elapsed_ms)
+			s.middleware.after_tool(ctx.server_user_data, tool.defn.name, &result, elapsed_ms)
 		}
-
+		result = _validate_structured_result(tool, result, ctx.allocator)
+		_observer_tool(s, ctx, tool.defn.name, elapsed_ms, result.is_error, ctx.raw_request, start = false)
+		if result.is_error {
+			_observer_error(s, ctx, error_kind_to_rpc_code_for_era(result.error_kind, era), result.error_message, ctx.raw_request)
+		}
+		ctx.tool_user_data = nil
 		return _build_tool_result_response(s, id, result, era)
 	}
 
 	return build_error_response(id, ERR_METHOD_NOT_FOUND,
-		fmt.tprintf("unknown tool: %s", tool_name), context.temp_allocator)
+		fmt.tprintf("unknown tool: %s", tool_name), ctx.allocator)
 }
 
 @(private)
@@ -301,26 +279,14 @@ _handle_resources_list :: proc(s: ^MCPServer, id: RPCID, era: Protocol_Era) -> s
 	strings.write_string(&b, `{"resources":[`)
 	for res, i in s.resources {
 		if i > 0 { strings.write_byte(&b, ',') }
-		strings.write_string(&b, `{"uri":`)
-		json_escape_string(&b, res.uri)
-		strings.write_string(&b, `,"name":`)
-		json_escape_string(&b, res.name)
-		if res.description != "" {
-			strings.write_string(&b, `,"description":`)
-			json_escape_string(&b, res.description)
-		}
-		if res.mime_type != "" {
-			strings.write_string(&b, `,"mimeType":`)
-			json_escape_string(&b, res.mime_type)
-		}
-		strings.write_byte(&b, '}')
+		_write_resource_definition(&b, res)
 	}
 	strings.write_string(&b, `]}`)
 	return _build_success_response(s, id, strings.to_string(b), era, true)
 }
 
 @(private)
-_handle_resources_read :: proc(s: ^MCPServer, id: RPCID, params: json.Value, era: Protocol_Era) -> string {
+_handle_resources_read :: proc(s: ^MCPServer, id: RPCID, params: json.Value, era: Protocol_Era, ctx: ^Request_Context) -> string {
 	params_obj, is_obj := params.(json.Object)
 	if !is_obj {
 		return build_error_response(id, ERR_INVALID_PARAMS, "params must be an object", context.temp_allocator)
@@ -341,13 +307,14 @@ _handle_resources_read :: proc(s: ^MCPServer, id: RPCID, params: json.Value, era
 
 		rr: Resource_Result
 		if res.context_handler != nil {
-			rr = res.context_handler(s.user_context, uri, context.temp_allocator)
+			rr = res.context_handler(ctx.server_user_data, uri, ctx.allocator)
 		} else {
-			rr = res.simple_handler(uri, context.temp_allocator)
+			rr = res.simple_handler(uri, ctx.allocator)
 		}
 
 		if rr.is_error {
-			return build_error_response(id, ERR_INTERNAL_ERROR, rr.error_message, context.temp_allocator)
+			code := error_kind_to_rpc_code_for_era(rr.error_kind, era)
+			return build_error_response(id, code, rr.error_message, ctx.allocator)
 		}
 
 		b := strings.builder_make(context.temp_allocator)
@@ -358,14 +325,22 @@ _handle_resources_read :: proc(s: ^MCPServer, id: RPCID, params: json.Value, era
 			strings.write_string(&b, `,"mimeType":`)
 			json_escape_string(&b, mime)
 		}
-		strings.write_string(&b, `,"text":`)
-		json_escape_string(&b, rr.content)
+		if rr.kind == .Blob {
+			strings.write_string(&b, `,"blob":`)
+			json_escape_string(&b, rr.blob)
+		} else {
+			strings.write_string(&b, `,"text":`)
+			json_escape_string(&b, rr.content)
+		}
+		_write_meta(&b, rr.meta)
 		strings.write_string(&b, `}]}`)
 		return _build_success_response(s, id, strings.to_string(b), era, true)
 	}
 
-	return build_error_response(id, ERR_METHOD_NOT_FOUND,
-		fmt.tprintf("unknown resource: %s", uri), context.temp_allocator)
+	code := ERR_METHOD_NOT_FOUND
+	if era == .Modern { code = ERR_INVALID_PARAMS }
+	return build_error_response(id, code,
+		fmt.tprintf("unknown resource: %s", uri), ctx.allocator)
 }
 
 @(private)
@@ -403,7 +378,7 @@ _handle_prompts_list :: proc(s: ^MCPServer, id: RPCID, era: Protocol_Era) -> str
 }
 
 @(private)
-_handle_prompts_get :: proc(s: ^MCPServer, id: RPCID, params: json.Value, era: Protocol_Era) -> string {
+_handle_prompts_get :: proc(s: ^MCPServer, id: RPCID, params: json.Value, era: Protocol_Era, ctx: ^Request_Context) -> string {
 	params_obj, is_obj := params.(json.Object)
 	if !is_obj {
 		return build_error_response(id, ERR_INVALID_PARAMS, "params must be an object", context.temp_allocator)
@@ -419,7 +394,7 @@ _handle_prompts_get :: proc(s: ^MCPServer, id: RPCID, params: json.Value, era: P
 	}
 
 	// Build args map from params.arguments object.
-	args := make(map[string]string, context.temp_allocator)
+	args := make(map[string]string, ctx.allocator)
 	if args_val, has_args := params_obj["arguments"]; has_args {
 		if args_obj, is_aobj := args_val.(json.Object); is_aobj {
 			for k, v in args_obj {
@@ -435,9 +410,9 @@ _handle_prompts_get :: proc(s: ^MCPServer, id: RPCID, params: json.Value, era: P
 
 		messages: []Prompt_Message
 		if p.context_handler != nil {
-			messages = p.context_handler(s.user_context, args, context.temp_allocator)
+			messages = p.context_handler(ctx.server_user_data, args, ctx.allocator)
 		} else {
-			messages = p.simple_handler(args, context.temp_allocator)
+			messages = p.simple_handler(args, ctx.allocator)
 		}
 
 		b := strings.builder_make(context.temp_allocator)

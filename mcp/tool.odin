@@ -3,6 +3,7 @@ package mcp
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:strings"
 import "base:runtime"
 
 // ── Handler signatures ────────────────────────────────────────────────────────
@@ -16,15 +17,16 @@ Simple_Tool_Handler :: #type proc(
 
 // Context_Tool_Handler receives the server's user_context pointer in addition
 // to the request parameters.  Cast ctx to your concrete server-state type.
-//
-//   _my_handler :: proc(ctx: rawptr, params: json.Value, alloc: runtime.Allocator) -> mcp.Tool_Result {
-//       state := cast(^My_State)ctx
-//       // use state.db, state.config, etc.
-//   }
 Context_Tool_Handler :: #type proc(
     ctx:       rawptr,
     params:    json.Value,
     allocator: runtime.Allocator,
+) -> Tool_Result
+
+// Request_Tool_Handler receives the complete host-owned request context.
+Request_Tool_Handler :: #type proc(
+    ctx:    ^Request_Context,
+    params: json.Value,
 ) -> Tool_Result
 
 // ToolHandler is a backward-compatible alias for Simple_Tool_Handler.
@@ -33,19 +35,33 @@ ToolHandler :: Simple_Tool_Handler
 
 // ── Tool definition ───────────────────────────────────────────────────────────
 
-// ToolDefinition describes a tool for the tools/list response.
-ToolDefinition :: struct {
-    name:         string,
-    description:  string,
-    input_schema: string, // verbatim JSON Schema object
+Tool_Annotations :: struct {
+    title:        string,
+    read_only:    Optional_Bool,
+    destructive:  Optional_Bool,
+    idempotent:   Optional_Bool,
+    open_world:   Optional_Bool,
 }
 
-// Tool pairs a definition with its handler(s).
-// Set exactly one of simple_handler or context_handler.
+// ToolDefinition describes a tool for the tools/list response. Schema and meta
+// fields are raw JSON fragments; empty optional fields are omitted.
+ToolDefinition :: struct {
+    name:          string,
+    description:   string,
+    input_schema:  string, // verbatim JSON Schema object
+    title:         string,
+    output_schema: string,
+    annotations:   Tool_Annotations,
+    meta:          string,
+}
+
+// Tool pairs a definition with exactly one handler.
 Tool :: struct {
     defn:            ToolDefinition,
-    simple_handler:  Simple_Tool_Handler,   // nil if using context_handler
-    context_handler: Context_Tool_Handler,  // nil if using simple_handler
+    simple_handler:  Simple_Tool_Handler,   // nil when another handler is used
+    context_handler: Context_Tool_Handler,  // nil when another handler is used
+    request_handler: Request_Tool_Handler,  // nil when another handler is used
+    user_data:       rawptr,
 }
 
 // RegisteredTool is a backward-compatible alias for Tool.
@@ -54,48 +70,92 @@ RegisteredTool :: Tool
 
 // ── Tool result ───────────────────────────────────────────────────────────────
 
-// Tool_Content_Kind identifies the type of content in a Tool_Content item.
-Tool_Content_Kind :: enum { Text }
-
-// Tool_Content holds one item in a tool result's content array.
-Tool_Content :: struct {
-    kind: Tool_Content_Kind,
-    text: string,
-}
-
-// Tool_Result is the return type for all tool handlers.
-// On success: is_error=false, error_kind=.None, content holds the payload.
-// On failure: is_error=true, error_kind describes the problem, error_message is human-readable.
+// Tool_Result is the return type for all tool handlers. structured_content and
+// meta are optional raw JSON fragments. New fields are zero-value compatible
+// with the original text-only result.
 Tool_Result :: struct {
-    content:       []Tool_Content,
-    is_error:      bool,
-    error_kind:    Tool_Error_Kind,
-    error_message: string,
+    content:            []Tool_Content,
+    is_error:           bool,
+    error_kind:         Tool_Error_Kind,
+    error_message:      string,
+    structured_content: string,
+    meta:               string,
+    error_taxonomy:     Error_Taxonomy,
 }
 
 // ── Constructors ──────────────────────────────────────────────────────────────
 
 // tool_ok returns a successful Tool_Result with a single text content item.
 tool_ok :: proc(text: string, allocator: runtime.Allocator) -> Tool_Result {
-    content    := make([]Tool_Content, 1, allocator)
-    content[0]  = Tool_Content{kind = .Text, text = text}
+    content   := make([]Tool_Content, 1, allocator)
+    content[0] = text_content(text)
     return Tool_Result{content = content, is_error = false, error_kind = .None}
+}
+
+// tool_ok_content wraps a host-provided content slice without copying it.
+tool_ok_content :: proc(content: []Tool_Content) -> Tool_Result {
+    return Tool_Result{content = content, is_error = false, error_kind = .None}
+}
+
+// tool_ok_structured compacts structured_json and uses the same serialization
+// for structuredContent and a backward-compatible text content block.
+tool_ok_structured :: proc(structured_json: string, allocator: runtime.Allocator) -> (Tool_Result, bool) {
+    compact, ok := json_compact_fragment(structured_json, allocator)
+    if !ok { return Tool_Result{}, false }
+    content := make([]Tool_Content, 1, allocator)
+    content[0] = text_content(compact)
+    return Tool_Result{
+        content = content,
+        is_error = false,
+        error_kind = .None,
+        structured_content = compact,
+    }, true
 }
 
 // tool_error returns a failure Tool_Result with a structured error kind.
 tool_error :: proc(kind: Tool_Error_Kind, message: string, allocator: runtime.Allocator) -> Tool_Result {
-    content    := make([]Tool_Content, 1, allocator)
-    content[0]  = Tool_Content{kind = .Text, text = message}
+    content   := make([]Tool_Content, 1, allocator)
+    content[0] = text_content(message)
     return Tool_Result{
-        content       = content,
-        is_error      = true,
-        error_kind    = kind,
+        content        = content,
+        is_error       = true,
+        error_kind     = kind,
+        error_message  = message,
+        error_taxonomy = error_taxonomy_for_kind(kind),
+    }
+}
+
+// tool_error_detail returns an execution error with machine-readable detail in
+// structuredContent and a human-readable text content block.
+tool_error_detail :: proc(kind: Tool_Error_Kind, taxonomy: Error_Taxonomy, message: string, path: string, allocator: runtime.Allocator) -> Tool_Result {
+    content := make([]Tool_Content, 1, allocator)
+    content[0] = text_content(message)
+
+    b := strings.builder_make(allocator)
+    strings.write_string(&b, `{"error":{"kind":`)
+    json_escape_string(&b, error_kind_name(kind))
+    strings.write_string(&b, `,"taxonomy":`)
+    json_escape_string(&b, error_taxonomy_name(taxonomy))
+    strings.write_string(&b, `,"message":`)
+    json_escape_string(&b, message)
+    if path != "" {
+        strings.write_string(&b, `,"path":`)
+        json_escape_string(&b, path)
+    }
+    strings.write_string(&b, `}}`)
+
+    return Tool_Result{
+        content = content,
+        is_error = true,
+        error_kind = kind,
         error_message = message,
+        structured_content = strings.to_string(b),
+        error_taxonomy = taxonomy,
     }
 }
 
 // tool_invalid returns a failure Tool_Result for missing or invalid parameters.
 tool_invalid :: proc(field: string, reason: string, allocator: runtime.Allocator) -> Tool_Result {
-    msg := fmt.aprintf("invalid param '%s': %s", field, reason, allocator)
+    msg := fmt.aprintf("invalid param '%s': %s", field, reason, allocator = allocator)
     return tool_error(.Invalid_Params, msg, allocator)
 }

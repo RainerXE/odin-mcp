@@ -226,6 +226,10 @@ _handle_discover :: proc(s: ^MCPServer, id: RPCID) -> string {
 	_write_capabilities(&b, s)
 	strings.write_string(&b, `,"_meta":{"` + MCP_SERVER_INFO_META_KEY + `":{"name":`)
 	json_escape_string(&b, s.name)
+	if s.title != "" {
+		strings.write_string(&b, `,"title":`)
+		json_escape_string(&b, s.title)
+	}
 	strings.write_string(&b, `,"version":`)
 	json_escape_string(&b, s.version)
 	strings.write_string(&b, `}}`)

@@ -54,6 +54,7 @@ modern_discover_returns_identity_capabilities_and_cache_hints :: proc(t: ^testin
 	defer delete(s.tools)
 	defer delete(s.resources)
 	defer delete(s.prompts)
+	s.title = "Test Server"
 	s.instructions = "Use the test tools."
 
 	resp := _dispatch_payload(t, &s, _modern_payload(`"discover-1"`, "server/discover"))
@@ -61,7 +62,7 @@ modern_discover_returns_identity_capabilities_and_cache_hints :: proc(t: ^testin
 		`"resultType":"complete"`,
 		`"supportedVersions":["2026-07-28","2025-11-25"]`,
 		`"capabilities":{"tools":{}}`,
-		`"io.modelcontextprotocol/serverInfo":{"name":"test-server","version":"1.0.0"}`,
+		`"io.modelcontextprotocol/serverInfo":{"name":"test-server","title":"Test Server","version":"1.0.0"}`,
 		`"instructions":"Use the test tools."`,
 		`"ttlMs":0`,
 		`"cacheScope":"private"`,

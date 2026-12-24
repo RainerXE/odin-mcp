@@ -1,6 +1,7 @@
 // types.odin — Core MCP protocol types, constants, and the MCPServer struct.
 package mcp
 
+import "base:runtime"
 import "core:encoding/json"
 
 // ── JSON-RPC 2.0 ID ───────────────────────────────────────────────────────────
@@ -57,6 +58,7 @@ Cache_Scope :: enum {
 MCPServer :: struct {
     name:         string,
     version:      string,
+    title:        string,
     tools:        [dynamic]Tool,
     resources:    [dynamic]Resource_Def,
     prompts:      [dynamic]Prompt_Def,
@@ -86,4 +88,11 @@ MCPServer :: struct {
     // hosts can opt into longer-lived or public cacheable catalogues.
     cache_ttl_ms: int,
     cache_scope: Cache_Scope,
+
+    // Explicit-api allocation and observability state. Legacy server_init
+    // leaves owns_config false and observer nil.
+    allocator:     runtime.Allocator,
+    arena:         runtime.Arena,
+    owns_config:   bool,
+    observer:      ^Observer,
 }

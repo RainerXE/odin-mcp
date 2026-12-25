@@ -70,9 +70,16 @@ RegisteredTool :: Tool
 
 // ── Tool result ───────────────────────────────────────────────────────────────
 
+Tool_Result_Kind :: enum {
+    Complete,
+    Input_Required,
+    Task,
+}
+
 // Tool_Result is the return type for all tool handlers. structured_content and
 // meta are optional raw JSON fragments. New fields are zero-value compatible
-// with the original text-only result.
+// with the original text-only result. Input_Required and Task ignore the
+// complete-result content fields and use their extension-specific payloads.
 Tool_Result :: struct {
     content:            []Tool_Content,
     is_error:           bool,
@@ -81,6 +88,11 @@ Tool_Result :: struct {
     structured_content: string,
     meta:               string,
     error_taxonomy:     Error_Taxonomy,
+    kind:               Tool_Result_Kind,
+    input_requests:     string,
+    request_state:      string,
+    has_request_state:  bool,
+    task:               Task,
 }
 
 // ── Constructors ──────────────────────────────────────────────────────────────

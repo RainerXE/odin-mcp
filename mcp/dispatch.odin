@@ -25,6 +25,8 @@ dispatch :: proc(s: ^Server, request_bytes: []u8, ctx: ^Request_Context) -> (res
 	ctx.meta = {}
 	ctx.progress_token = ""
 	ctx.tool_user_data = nil
+	ctx.input_responses = nil
+	ctx.request_state = ""
 	ctx.raw_request = string(request_bytes)
 	if ctx.server_user_data == nil { ctx.server_user_data = s.user_context }
 
@@ -55,8 +57,10 @@ dispatch :: proc(s: ^Server, request_bytes: []u8, ctx: ^Request_Context) -> (res
 
 	// Successful requests emit one receive event with the parsed method.
 	_observer_request(s, ctx, req.method, ctx.raw_request)
-	resp, has_response := _dispatch_with_context(s, req, ctx)
+	subscription_acknowledged := false
+	resp, has_response := _dispatch_with_context(s, req, ctx, &subscription_acknowledged)
 	if !has_response { return "", .Notification }
+	if subscription_acknowledged { return resp, .Subscription }
 	return resp, .Ok
 }
 

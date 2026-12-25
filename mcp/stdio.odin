@@ -103,6 +103,10 @@ _serve_stdio_impl :: proc(s: ^Server, callback: Stdio_Message_Callback, user_dat
 			progress = _stdio_progress_write,
 		}
 		response, dispatch_status := dispatch(s, raw, &ctx)
+		if dispatch_status == .Subscription {
+			write_string_message(response)
+			continue
+		}
 		if dispatch_status == .Ok && request_cancellation_status(&ctx) != .Cancelled {
 			write_string_message(response)
 		}

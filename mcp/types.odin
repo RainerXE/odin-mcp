@@ -27,6 +27,7 @@ ERR_METHOD_NOT_FOUND :: -32601
 ERR_INVALID_PARAMS   :: -32602
 ERR_INTERNAL_ERROR   :: -32603
 ERR_UNSUPPORTED_PROTOCOL_VERSION :: -32022
+ERR_MISSING_REQUIRED_CLIENT_CAPABILITY :: -32021
 
 // Protocol versions supported by the dual-era server. MCP_PROTOCOL_VERSION is
 // retained as the legacy name for compatibility with existing consumers.
@@ -41,6 +42,8 @@ MCP_CLIENT_INFO_META_KEY           :: "io.modelcontextprotocol/clientInfo"
 MCP_CLIENT_CAPABILITIES_META_KEY   :: "io.modelcontextprotocol/clientCapabilities"
 MCP_SERVER_INFO_META_KEY           :: "io.modelcontextprotocol/serverInfo"
 MCP_PROGRESS_TOKEN_META_KEY        :: "io.modelcontextprotocol/progressToken"
+MCP_SUBSCRIPTION_ID_META_KEY       :: "io.modelcontextprotocol/subscriptionId"
+MCP_TASKS_EXTENSION                :: "io.modelcontextprotocol/tasks"
 
 Protocol_Era :: enum {
     Legacy,
@@ -96,4 +99,9 @@ MCPServer :: struct {
     arena:         runtime.Arena,
     owns_config:   bool,
     observer:      ^Observer,
+
+    // Optional extension handlers are borrowed host state. The host keeps them
+    // alive until destroy and synchronizes any mutation with dispatch.
+    task_store:    ^Task_Store,
+    subscriptions: ^Subscription_Handler,
 }

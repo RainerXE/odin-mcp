@@ -13,6 +13,12 @@ init :: proc(s: ^Server, cfg: Server_Config, allocator: runtime.Allocator) -> In
 	if s == nil || cfg.name == "" || cfg.version == "" || allocator.procedure == nil {
 		return .Invalid_Config
 	}
+	if cfg.task_store != nil && !_task_store_configured(cfg.task_store) {
+		return .Invalid_Config
+	}
+	if cfg.subscriptions != nil && cfg.subscriptions.listen == nil {
+		return .Invalid_Config
+	}
 
 	s^ = {}
 	if runtime.arena_init(&s.arena, DEFAULT_SERVER_ARENA_BLOCK_SIZE, allocator) != nil {
@@ -36,6 +42,8 @@ init :: proc(s: ^Server, cfg: Server_Config, allocator: runtime.Allocator) -> In
 	s.cache_ttl_ms = cfg.cache.default_ttl_ms
 	s.cache_scope = cfg.cache.default_scope
 	s.observer = cfg.observer
+	s.task_store = cfg.task_store
+	s.subscriptions = cfg.subscriptions
 
 	if len(cfg.supported_versions) > 0 {
 		versions := make([]string, len(cfg.supported_versions), s.allocator)

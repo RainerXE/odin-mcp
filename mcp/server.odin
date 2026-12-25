@@ -27,6 +27,8 @@ server_init :: proc(s: ^MCPServer, name: string, version: string) {
 	s.arena = {}
 	s.owns_config = false
 	s.observer = nil
+	s.task_store = nil
+	s.subscriptions = nil
 }
 
 // server_set_context stores a rawptr that is forwarded to every Context_*_Handler.
@@ -91,7 +93,8 @@ _method_not_found_response :: proc(id: RPCID, method: string) -> string {
 }
 
 @(private)
-_dispatch_with_context :: proc(s: ^MCPServer, req: MCPRequest, ctx: ^Request_Context) -> (resp: string, has_resp: bool) {
+_dispatch_with_context :: proc(s: ^MCPServer, req: MCPRequest, ctx: ^Request_Context, subscription_acknowledged: ^bool = nil) -> (resp: string, has_resp: bool) {
+	if subscription_acknowledged != nil { subscription_acknowledged^ = false }
 	defer {
 		if has_resp { _observer_response(s, ctx, resp) }
 	}
@@ -116,6 +119,12 @@ _dispatch_with_context :: proc(s: ^MCPServer, req: MCPRequest, ctx: ^Request_Con
 	ctx.progress_token = _extract_progress_token(req, ctx.allocator)
 	_observer_request(s, ctx, req.method, ctx.raw_request, validated = true)
 	era := resolution.era
+	if era == .Modern && req.method == "tools/call" {
+		if message := _extract_mrtr_params(req, ctx); message != "" {
+			if is_notification { return "", false }
+			return build_error_response(req.id, ERR_INVALID_PARAMS, message, ctx.allocator), true
+		}
+	}
 	switch req.method {
 	case "server/discover":
 		if is_notification { return "", false }
@@ -136,6 +145,7 @@ _dispatch_with_context :: proc(s: ^MCPServer, req: MCPRequest, ctx: ^Request_Con
 
 	case "notifications/cancelled":
 		_observer_cancelled(s, ctx, ctx.raw_request)
+		if era == .Modern { _route_subscription_cancellation(s, req, ctx) }
 		return "", false
 
 	case "ping":
@@ -169,6 +179,22 @@ _dispatch_with_context :: proc(s: ^MCPServer, req: MCPRequest, ctx: ^Request_Con
 		if is_notification { return "", false }
 		return _handle_prompts_get(s, req.id, params, era, ctx), true
 
+	case "tasks/get":
+		if is_notification { return "", false }
+		return _handle_tasks_get(s, req.id, req.params, ctx), true
+
+	case "tasks/update":
+		if is_notification { return "", false }
+		return _handle_tasks_update(s, req.id, req.params, ctx), true
+
+	case "tasks/cancel":
+		if is_notification { return "", false }
+		return _handle_tasks_cancel(s, req.id, req.params, ctx), true
+
+	case "subscriptions/listen":
+		if is_notification { return "", false }
+		return _handle_subscriptions_listen(s, req.id, req.params, ctx, subscription_acknowledged), true
+
 	case:
 		if is_notification { return "", false }
 		return _method_not_found_response(req.id, req.method), true
@@ -181,7 +207,7 @@ _handle_initialize :: proc(s: ^MCPServer, id: RPCID) -> string {
 	strings.write_string(&b, `{"protocolVersion":"`)
 	strings.write_string(&b, MCP_PROTOCOL_VERSION)
 	strings.write_string(&b, `","capabilities":`)
-	_write_capabilities(&b, s)
+	_write_capabilities(&b, s, .Legacy)
 	strings.write_string(&b, `,"serverInfo":{"name":`)
 	json_escape_string(&b, s.name)
 	if s.title != "" {
@@ -286,7 +312,7 @@ _handle_tools_call :: proc(s: ^MCPServer, id: RPCID, params: json.Value, era: Pr
 			_observer_error(s, ctx, error_kind_to_rpc_code_for_era(result.error_kind, era), result.error_message, ctx.raw_request)
 		}
 		ctx.tool_user_data = nil
-		return _build_tool_result_response(s, id, result, era)
+		return _build_tool_response(s, id, result, ctx)
 	}
 
 	return build_error_response(id, ERR_METHOD_NOT_FOUND,

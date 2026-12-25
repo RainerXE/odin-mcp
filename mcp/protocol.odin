@@ -146,13 +146,35 @@ _write_supported_versions :: proc(b: ^strings.Builder, s: ^MCPServer) {
 }
 
 @(private)
-_write_capabilities :: proc(b: ^strings.Builder, s: ^MCPServer) {
-	strings.write_string(b, `{"tools":{}`)
+_write_capabilities :: proc(b: ^strings.Builder, s: ^MCPServer, era: Protocol_Era) {
+	subscriptions := _subscription_capabilities(s)
+	if era == .Legacy { subscriptions = Subscription_Capabilities{} }
+
+	strings.write_string(b, `{"tools":{`)
+	if subscriptions.tools_list_changed { strings.write_string(b, `"listChanged":true`) }
+	strings.write_byte(b, '}')
 	if len(s.resources) > 0 {
-		strings.write_string(b, `,"resources":{}`)
+		strings.write_string(b, `,"resources":{`)
+		first := true
+		if subscriptions.resource_updates {
+			_write_field_prefix(b, &first, "subscribe")
+			strings.write_string(b, "true")
+		}
+		if subscriptions.resources_list_changed {
+			_write_field_prefix(b, &first, "listChanged")
+			strings.write_string(b, "true")
+		}
+		strings.write_byte(b, '}')
 	}
 	if len(s.prompts) > 0 {
-		strings.write_string(b, `,"prompts":{}`)
+		strings.write_string(b, `,"prompts":{`)
+		if subscriptions.prompts_list_changed { strings.write_string(b, `"listChanged":true`) }
+		strings.write_byte(b, '}')
+	}
+	if era == .Modern && _task_store_configured(s.task_store) {
+		strings.write_string(b, `,"extensions":{`)
+		json_escape_string(b, MCP_TASKS_EXTENSION)
+		strings.write_string(b, `:{}}`)
 	}
 	strings.write_byte(b, '}')
 }
@@ -200,6 +222,16 @@ _build_tool_result_response :: proc(s: ^MCPServer, id: RPCID, result: Tool_Resul
 }
 
 @(private)
+_build_tool_response :: proc(s: ^MCPServer, id: RPCID, result: Tool_Result, ctx: ^Request_Context) -> string {
+	switch result.kind {
+	case .Complete:       return _build_tool_result_response(s, id, result, ctx.protocol)
+	case .Input_Required: return _build_input_required_response(s, id, result, ctx)
+	case .Task:           return _build_task_create_response(s, id, result, ctx)
+	}
+	return build_error_response(id, ERR_INTERNAL_ERROR, "unknown tool result kind", ctx.allocator)
+}
+
+@(private)
 _build_unsupported_protocol_version_response :: proc(s: ^MCPServer, id: RPCID, requested: string) -> string {
 	data := strings.builder_make(context.temp_allocator)
 	strings.write_string(&data, `{"supported":`)
@@ -223,7 +255,7 @@ _handle_discover :: proc(s: ^MCPServer, id: RPCID) -> string {
 	strings.write_string(&b, `{"supportedVersions":`)
 	_write_supported_versions(&b, s)
 	strings.write_string(&b, `,"capabilities":`)
-	_write_capabilities(&b, s)
+	_write_capabilities(&b, s, .Modern)
 	strings.write_string(&b, `,"_meta":{"` + MCP_SERVER_INFO_META_KEY + `":{"name":`)
 	json_escape_string(&b, s.name)
 	if s.title != "" {

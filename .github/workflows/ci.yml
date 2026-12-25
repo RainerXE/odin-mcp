@@ -40,6 +40,7 @@ jobs:
           odin build examples/03_structured_stdio -out:build/structured_stdio
           odin build examples/04_async_cancel -out:build/async_cancel
           odin build examples/05_progress_stdio -out:build/progress_stdio
+          odin build examples/06_extensions -out:build/extensions
 
       - name: Run in-memory example
         run: build/in_memory
@@ -55,6 +56,12 @@ jobs:
 
       - name: Synchronous stdio progress test
         run: python3 tests/progress_stdio.py build/progress_stdio
+
+      - name: Extensions example test
+        run: python3 tests/extensions_example.py build/extensions
+
+      - name: Extension protocol transcript tests
+        run: python3 tests/protocol_transcripts.py build/extensions tests/extension_fixtures stdio
 
       - name: Protocol transcript tests
         run: python3 tests/protocol_transcripts.py build/example

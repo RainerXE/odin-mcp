@@ -30,6 +30,8 @@ Server_Config :: struct {
     observer:           ^Observer,
     user_context:       rawptr,
     validate_input:     bool,
+    task_store:         ^Task_Store,
+    subscriptions:      ^Subscription_Handler,
 }
 
 Init_Error :: enum {
@@ -51,6 +53,7 @@ Dispatch_Status :: enum {
     Ok,               // response contains a JSON-RPC result or error
     Notification,     // no response is required
     Invalid_Context,  // host supplied a nil server/context/allocator
+    Subscription,     // response is a subscription acknowledgement notification
 }
 
 // Implementation strings are borrowed from the parsed request and remain valid
@@ -87,4 +90,7 @@ Request_Context :: struct {
     protocol_version: string,
     meta:             Request_Meta,
     raw_request:      string,
+    // MRTR retry values are request-derived and valid only during dispatch.
+    input_responses:  json.Value,
+    request_state:    string,
 }

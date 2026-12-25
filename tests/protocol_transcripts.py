@@ -7,6 +7,7 @@ Each fixture line has this shape:
 `expect` is matched recursively as a subset; arrays must have the same length.
 `expect: null` denotes a notification, which must not produce a response.
 `absent` contains dot-separated object paths that must not occur in the response.
+Arguments after the fixture directory are passed through to the binary.
 """
 
 import json
@@ -47,7 +48,7 @@ def value_at_path(value, path):
     return True, current
 
 
-def run_fixture(binary, fixture):
+def run_fixture(binary, fixture, binary_args=()):
     entries = []
     with fixture.open(encoding="utf-8") as handle:
         for line_number, line in enumerate(handle, 1):
@@ -66,7 +67,7 @@ def run_fixture(binary, fixture):
         for entry in entries
     ).encode()
     proc = subprocess.run(
-        [str(binary)],
+        [str(binary), *binary_args],
         input=input_bytes,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -93,11 +94,12 @@ def run_fixture(binary, fixture):
 def main():
     binary = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("build/example")
     fixtures = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(__file__).parent / "fixtures"
+    binary_args = sys.argv[3:]
     files = sorted(fixtures.glob("*.jsonl"))
     if not files:
         fail(f"no JSONL fixtures found in {fixtures}")
     for fixture in files:
-        run_fixture(binary, fixture)
+        run_fixture(binary, fixture, binary_args)
 
 
 if __name__ == "__main__":

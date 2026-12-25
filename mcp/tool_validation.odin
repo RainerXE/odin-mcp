@@ -30,6 +30,7 @@ _ensure_structured_text :: proc(result: ^Tool_Result, allocator: runtime.Allocat
 @(private)
 _validate_structured_result :: proc(tool: Tool, result: Tool_Result, allocator: runtime.Allocator) -> Tool_Result {
 	adjusted := result
+	if adjusted.kind != .Complete { return adjusted }
 	if adjusted.structured_content == "" {
 		if tool.defn.output_schema != "" && !adjusted.is_error {
 			return tool_error_detail(.Internal, .Internal, "outputSchema requires structuredContent", "$", allocator)

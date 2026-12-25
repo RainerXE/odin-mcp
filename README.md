@@ -85,13 +85,19 @@ response, status := mcp.dispatch(&server, request_bytes, &ctx)
 // status == .Ok: response is a JSON-RPC result or error.
 // status == .Notification: no response is required.
 // status == .Invalid_Context: the host supplied an invalid server/context.
+// status == .Subscription: response is a subscription acknowledgement notification.
 ```
 
 Raw dispatch preserves integer request IDs exactly. For compatibility with the
 original stdio adapter, tool, resource, and prompt handler parameters represent
 JSON numbers as `json.Float` in both protocol eras. The validator accepts
 mathematically integral floats as JSON Schema integers so opt-in validation
-behaves consistently without changing that existing handler contract.
+behaves consistently without changing that existing handler contract. New
+extension-facing values are deliberately different: MRTR `input_responses` and
+raw params passed to task/subscription callbacks retain `json.Integer` when the
+wire value is an integer, avoiding precision loss for host-defined payloads.
+Legacy requests continue to ignore unknown MRTR fields rather than rejecting
+them as modern requests do.
 
 `request_allocator` and `request_bytes` are supplied by the host. The response
 is allocated from `ctx.allocator`; release the request arena only after the
@@ -135,11 +141,13 @@ The in-memory `dispatch` function returns the resulting response to the host.
 The synchronous stdio adapter suppresses the final response when the status is
 `.Cancelled`, while still allowing a deadline/timeout error response. A host
 worker must apply the same output policy required by its transport. Incoming
-`notifications/cancelled` messages only emit the observer event in core
-`dispatch`; the host routes their top-level `params.requestId` to the appropriate
-token. Other transports can use `cancellation_request_id(raw, allocator)`; string
-IDs borrow from that allocator. Hosts that handle a notification themselves must
-forward it to `dispatch` if they want its core observer events.
+`notifications/cancelled` messages emit the observer event in core `dispatch`;
+the host routes their top-level `params.requestId` to the appropriate token.
+Modern cancellation messages also offer the ID to the optional subscription
+cancel callback. Other transports can use `cancellation_request_id(raw,
+allocator)`; string IDs borrow from that allocator. Hosts that handle a
+notification themselves must forward it to `dispatch` if they want observer
+events or subscription cancellation routing.
 
 ### Progress
 
@@ -189,6 +197,111 @@ response. Blank frames are skipped. The host owns the active-request map,
 worker lifecycle, cancellation routing, stdout serialization, and server
 teardown. See `examples/04_async_cancel/main.odin` for a complete host-thread
 example and `examples/05_progress_stdio/main.odin` for synchronous progress.
+
+## Optional extensions
+
+Extensions are opt-in through `Server_Config`, use the same in-memory `dispatch`
+seam, and are modern-protocol features. Legacy method handling and legacy
+`initialize` capabilities remain unchanged. See
+`examples/06_extensions/main.odin` for a complete host-owned example.
+
+### Multi round-trip requests (MRTR)
+
+A request-aware tool handler can return `tool_input_required` instead of a final
+result. The constructor validates and compacts `inputRequests` and accepts an
+opaque `requestState`; at least one field is required.
+
+```odin
+result, ok := mcp.tool_input_required(`{
+    "confirm": {
+        "method": "elicitation/create",
+        "params": {
+            "mode": "form",
+            "message": "Continue?",
+            "requestedSchema": {"type": "object"}
+        }
+    }
+}`, "opaque-state", ctx.allocator)
+```
+
+Modern `tools/call` responses then use `resultType: "input_required"`. The client
+retries the original method with a new JSON-RPC ID and top-level
+`params.inputResponses` and, when supplied, `params.requestState`. Request
+handlers read these through `ctx.input_responses`, `ctx.request_state`, and
+`request_input_response(ctx, key)`. Use `request_handler` for retries: simple and
+context handlers do not receive the request context. MRTR response generation is
+currently implemented for `tools/call`, not `resources/read` or `prompts/get`.
+
+The library checks method-level client capabilities for `elicitation/create`,
+`sampling/createMessage`, and `roots/list`, returning standard `-32021` errors
+when required capabilities are absent. Handlers remain responsible for
+mode-specific elicitation/sampling options and request schemas. No direct
+sampling or roots implementation is added. `requestState` is attacker-controlled:
+handlers must validate its integrity and, when it influences authorization or
+business logic, bind it to the principal, request, and a short expiry. The library
+does not retain MRTR state between calls.
+
+### Host-backed Tasks
+
+`Server_Config.task_store` accepts a host-owned `Task_Store` with synchronous
+`create`, `get`, `update`, and `cancel` callbacks. All four are required when the
+extension is enabled. The server advertises
+`capabilities.extensions['io.modelcontextprotocol/tasks']` only for a complete
+store, and requires the client to declare the same extension per request.
+
+A tool returns `tool_task(Task{...})`. Before dispatch returns `resultType:
+"task"`, the create callback must persist its own copy and return `.Ok`; this is
+the library's durability seam, not a database implementation. The host owns task
+ID entropy, ISO 8601 timestamps, execution, scheduling, retention, and
+synchronization. Creation validates status-specific payloads and inputRequest
+structure and capabilities before persistence, so malformed tasks are not
+stored; every poll rechecks the polling client's capabilities. The creation
+response itself carries the base Task fields. Callback inputs are borrowed and
+must be copied when retained.
+Lookup results must remain valid through serialization, typically by allocating
+them from `ctx.allocator` or immutable host storage.
+
+`tasks/get` returns the host's detailed task with `resultType: "complete"`:
+`working`, `input_required` plus `inputRequests`, `completed` plus `result`,
+`failed` plus a JSON-RPC `error`, or `cancelled`. `tasks/update` passes borrowed
+`inputResponses` to the host and acknowledges with an empty complete result;
+the host ignores unknown/already-satisfied keys and resumes execution.
+`tasks/cancel` is likewise a cooperative host callback. Unknown tasks map to
+`-32602`, store failures to `-32603`, and missing capabilities to `-32021`.
+Tool-level `isError: true` results belong in a `completed` task, not a `failed`
+task. The library starts no workers and stores no tasks.
+
+### Host-driven subscriptions
+
+`Server_Config.subscriptions` accepts a `Subscription_Handler` containing host
+capabilities, a `listen` callback, and an optional `cancel` callback. The host
+owns active streams, event sources, and output synchronization; the library
+keeps no subscription registry. Discovery advertises the configured list-change
+and resource-subscription flags.
+
+For `subscriptions/listen`, dispatch validates the requested filter and calls
+the host with the supported subset. The acknowledgement is intersected with
+both the request and host capabilities, so unsupported or unrequested events
+are omitted. Success returns `Dispatch_Status.Subscription`: the response string
+is a `notifications/subscriptions/acknowledged` notification, not a final
+JSON-RPC response. The host must emit that acknowledgement before any event and
+keep the stream open. The synchronous stdio adapter writes the acknowledgement
+and continues reading; split/custom transports must handle the status
+explicitly. Synchronous stdio still needs a host event source, such as a later
+host callback or a host thread, and that source must serialize its writes with
+adapter output; otherwise the acknowledged stream remains open until
+cancellation or transport close. Use split callback mode when the host cannot
+provide that synchronization. The listen callback must not emit events before
+dispatch returns.
+
+Hosts emit only acknowledged event types with
+`build_subscription_notification(subscription_id, method, params_json,
+allocator)`, which adds the exact request ID under
+`_meta['io.modelcontextprotocol/subscriptionId']`. Modern cancellation notifications
+offer their target ID to the host's cancel callback. For graceful server-side
+shutdown, `build_subscription_closed_response` creates the final complete
+response with the same subscription metadata. Task ID filters additionally
+require the Tasks capability and a configured task store.
 
 ## API
 
@@ -371,6 +484,10 @@ dependency.
 | Cancellation tokens | Host-owned and kept alive until all users finish. The flag is atomic; the token object itself must not be copied while shared. |
 | Progress callbacks and tokens | Callback and user data are host-owned. Request-derived token strings are valid during dispatch/callback only; numeric tokens are formatted in the request allocator. |
 | Split stdio messages | Raw frames and parsed fields are borrowed only for the callback. Asynchronous hosts copy them into worker-owned memory before returning. |
+| MRTR retry values | `input_responses` and `request_state` are request-derived and valid only during dispatch. Handlers copy anything needed afterwards. |
+| Task stores and tasks | Store pointers are borrowed host state. Create/update inputs are borrowed; the host persists copies. Lookup results must remain valid through serialization and are not retained by the library. |
+| Subscription handlers and filters | Handler pointers are borrowed host state. IDs and filter slices are borrowed during callbacks; active stream state and acknowledged slices must be copied or kept valid through serialization. |
+| Extension response builders | Returned strings and intermediate fragments use the supplied allocator. Request-scoped builders should use the request arena; host event builders use host-owned storage. |
 
 An explicit `Server` must not be copied after `init`: its arena allocator points
 into the server value. Call `destroy` before reinitializing a server. `destroy`
@@ -391,8 +508,9 @@ The library creates no background threads, event loops, listeners, singletons,
 or global protocol selection. Independent server instances can coexist in one
 process. Once registration is complete, dispatch reads server state without
 mutating it; concurrent dispatches on the same server are supported with
-distinct `Request_Context` values when handlers, user data, middleware, and
-observer callbacks are thread-safe. Registration and `destroy` require external
+distinct `Request_Context` values when handlers, user data, middleware,
+observer callbacks, task stores, and subscription handlers are thread-safe.
+Extension callbacks run synchronously on the dispatching thread. Registration and `destroy` require external
 synchronization and must not race dispatch. A `Request_Context` is mutable
 dispatch state and must not be shared by concurrent calls.
 
@@ -402,7 +520,7 @@ returns after EOF and leaves all worker and output synchronization to the host.
 Cancellation tokens are atomic, but request contexts, progress callbacks, and
 handler user data still require the synchronization described above. Hosts must
 join workers before destroying their arenas, tokens, callback state, or server.
-The library itself never starts a worker or active-request registry.
+The library itself never starts a worker or active-request/subscription registry.
 
 ---
 
@@ -416,6 +534,7 @@ The library supports both MCP protocol generations over the same stdio server:
 | Version | Legacy handshake | Per request in `params._meta` |
 | Successful result | Existing wire format | `resultType: "complete"` |
 | Cache hints | Not added | `ttlMs` and `cacheScope` on cacheable results |
+| MRTR / Tasks / subscriptions | Not added | Opt-in through handlers and host callbacks |
 | `ping` | Supported | Removed by the modern specification |
 
 Modern requests carry these reserved fields in `params._meta`:
@@ -456,7 +575,8 @@ use; explicit `init` copies them into the server arena. Nil or empty
 `supported_versions` selects the default modern + legacy pair. Lists retain
 registration order. `notifications/cancelled` is recognized without a response;
 core dispatch emits its observer event, while the split adapter exposes the
-standard top-level `requestId` for host routing to a cancellation token.
+standard top-level `requestId` for host routing to a cancellation token. Modern
+cancellations also offer that ID to the optional subscription cancel callback.
 Progress tokens are read from legacy `progressToken` or modern
 `io.modelcontextprotocol/progressToken` metadata, and adapters or hosts emit
 `notifications/progress` using the same token.
@@ -478,7 +598,8 @@ Robustness limits:
 Supported methods are `initialize` (legacy), `server/discover` (modern),
 `notifications/initialized`, `notifications/cancelled`, `ping` (legacy),
 `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`,
-and `prompts/get`.
+and `prompts/get`. Configured modern extensions add `tasks/get`, `tasks/update`,
+`tasks/cancel`, and `subscriptions/listen`.
 
 Run the protocol checks with:
 
@@ -489,11 +610,14 @@ odin build examples/02_in_memory -out:build/in_memory
 odin build examples/03_structured_stdio -out:build/structured_stdio
 odin build examples/04_async_cancel -out:build/async_cancel
 odin build examples/05_progress_stdio -out:build/progress_stdio
+odin build examples/06_extensions -out:build/extensions
 build/in_memory
 python3 tests/stdio_smoke.py build/example
 python3 tests/structured_stdio_smoke.py build/structured_stdio
 python3 tests/async_stdio.py build/async_cancel
 python3 tests/progress_stdio.py build/progress_stdio
+python3 tests/extensions_example.py build/extensions
+python3 tests/protocol_transcripts.py build/extensions tests/extension_fixtures stdio
 python3 tests/protocol_transcripts.py build/example
 ```
 

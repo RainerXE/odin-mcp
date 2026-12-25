@@ -2,6 +2,7 @@
 // Call server_init, register tools/resources/prompts, then server_run (blocks on stdin).
 package mcp
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
@@ -75,13 +76,9 @@ _extract_request :: proc(val: json.Value) -> (req: MCPRequest, ok: bool) {
 	req.params  = obj["params"] if "params" in obj else json.Null{}
 
 	if id_val, has_id := obj["id"]; has_id {
-		switch v in id_val {
-		case json.Integer: req.id = i64(v)
-		case json.Float:   req.id = f64(v)
-		case json.String:  req.id = string(v)
-		case json.Null, json.Boolean, json.Array, json.Object:
-			return {}, false
-		}
+		id, id_ok := _rpcid_from_json(id_val)
+		if !id_ok { return {}, false }
+		req.id = id
 	}
 
 	return req, true
@@ -116,6 +113,7 @@ _dispatch_with_context :: proc(s: ^MCPServer, req: MCPRequest, ctx: ^Request_Con
 	ctx.protocol = resolution.era
 	ctx.protocol_version = resolution.version
 	ctx.meta = _extract_request_meta(req)
+	ctx.progress_token = _extract_progress_token(req, ctx.allocator)
 	_observer_request(s, ctx, req.method, ctx.raw_request, validated = true)
 	era := resolution.era
 	switch req.method {
@@ -209,6 +207,22 @@ _handle_tools_list :: proc(s: ^MCPServer, id: RPCID, era: Protocol_Era) -> strin
 }
 
 @(private)
+_cancellation_tool_result :: proc(status: Cancellation_Status, allocator: runtime.Allocator) -> Tool_Result {
+	if status == .Deadline_Exceeded {
+		return tool_error_detail(.Timeout, .Internal, "request deadline exceeded", "", allocator)
+	}
+	return tool_error_detail(.Cancelled, .Protocol, "request cancelled", "", allocator)
+}
+
+@(private)
+_cancellation_tool_response :: proc(s: ^MCPServer, id: RPCID, era: Protocol_Era, ctx: ^Request_Context, status: Cancellation_Status) -> string {
+	result := _cancellation_tool_result(status, ctx.allocator)
+	_observer_error(s, ctx, error_kind_to_rpc_code_for_era(result.error_kind, era), result.error_message, ctx.raw_request)
+	ctx.tool_user_data = nil
+	return _build_tool_result_response(s, id, result, era)
+}
+
+@(private)
 _handle_tools_call :: proc(s: ^MCPServer, id: RPCID, params: json.Value, era: Protocol_Era, ctx: ^Request_Context) -> string {
 	params_obj, is_obj := params.(json.Object)
 	if !is_obj {
@@ -240,6 +254,9 @@ _handle_tools_call :: proc(s: ^MCPServer, id: RPCID, params: json.Value, era: Pr
 		}
 
 		ctx.tool_user_data = tool.user_data
+		if status := request_cancellation_status(ctx); status != .None {
+			return _cancellation_tool_response(s, id, era, ctx, status)
+		}
 		if failure, failed := _validate_tool_input(s, tool, arguments, ctx.allocator); failed {
 			_observer_error(s, ctx, ERR_INVALID_PARAMS, failure.error_message, ctx.raw_request)
 			ctx.tool_user_data = nil
@@ -259,6 +276,9 @@ _handle_tools_call :: proc(s: ^MCPServer, id: RPCID, params: json.Value, era: Pr
 
 		if s.middleware.after_tool != nil {
 			s.middleware.after_tool(ctx.server_user_data, tool.defn.name, &result, elapsed_ms)
+		}
+		if status := request_cancellation_status(ctx); status != .None && !result.is_error {
+			result = _cancellation_tool_result(status, ctx.allocator)
 		}
 		result = _validate_structured_result(tool, result, ctx.allocator)
 		_observer_tool(s, ctx, tool.defn.name, elapsed_ms, result.is_error, ctx.raw_request, start = false)

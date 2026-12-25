@@ -134,7 +134,7 @@ observer_events_and_payload_redaction :: proc(t: ^testing.T) {
 	testing.expect_value(t, state.last_error, ERR_METHOD_NOT_FOUND)
 	testing.expect_value(t, state.responses, 2)
 
-	notification := `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"requestId":2}}}`
+	notification := `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"requestId":2}}`
 	status = _observer_dispatch(t, &s, notification)
 	testing.expect_value(t, status, Dispatch_Status.Notification)
 	testing.expect_value(t, state.cancelled, 1)

@@ -3,6 +3,7 @@ package mcp
 
 import "base:runtime"
 import "core:encoding/json"
+import "core:time"
 
 // Server is the explicit-api name for MCPServer. Both names share one
 // implementation so legacy and explicit-api consumers can coexist.
@@ -67,12 +68,20 @@ Request_Meta :: struct {
 }
 
 // Request_Context is owned by the host. The library borrows it for one
-// dispatch and never retains it or any pointer into request-owned memory.
+// dispatch and does not retain it afterwards. Request-derived fields and
+// strings are borrowed only during dispatch and its callbacks.
 Request_Context :: struct {
     allocator:        runtime.Allocator,
     server_user_data: rawptr,
     tool_user_data:   rawptr,
     host_user_data:   rawptr,
+    // Cooperative execution inputs are host-owned and must outlive dispatch.
+    cancellation:     ^Cancellation_Token,
+    deadline:         time.Time,
+    // Progress callbacks are synchronous; progress_token is request-derived.
+    progress:         Progress_Callback,
+    progress_user_data: rawptr,
+    progress_token:   string,
     request_id:       Request_ID,
     protocol:         Protocol_Era,
     protocol_version: string,

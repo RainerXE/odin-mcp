@@ -40,6 +40,7 @@ MCP_PROTOCOL_VERSION_META_KEY      :: "io.modelcontextprotocol/protocolVersion"
 MCP_CLIENT_INFO_META_KEY           :: "io.modelcontextprotocol/clientInfo"
 MCP_CLIENT_CAPABILITIES_META_KEY   :: "io.modelcontextprotocol/clientCapabilities"
 MCP_SERVER_INFO_META_KEY           :: "io.modelcontextprotocol/serverInfo"
+MCP_PROGRESS_TOKEN_META_KEY        :: "io.modelcontextprotocol/progressToken"
 
 Protocol_Era :: enum {
     Legacy,

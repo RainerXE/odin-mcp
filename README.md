@@ -101,6 +101,95 @@ synchronous stdio adapter (`mcp.serve_stdio`). The older `server_init`,
 `server_register_*`, and `server_run` entry points remain available for existing
 consumers; `server_run` is a compatibility wrapper around `serve_stdio`.
 
+## Execution control
+
+### Cancellation and deadlines
+
+`Cancellation_Token` is host-owned storage with an atomic cancellation flag. Its
+zero value means “not cancelled”; use `cancellation_token_init` to reset it,
+`cancellation_token_cancel` to request cancellation from any thread, and
+`cancellation_token_is_cancelled` to poll it. Keep the token alive until every
+worker using it has finished, and do not copy a token while it is shared.
+
+```odin
+token: mcp.Cancellation_Token
+mcp.cancellation_token_init(&token)
+ctx := mcp.Request_Context{
+    allocator = request_allocator,
+    cancellation = &token,
+    deadline = time.time_add(time.now(), 5 * time.Second),
+}
+response, status := mcp.dispatch(&server, request_bytes, &ctx)
+```
+
+Request-aware tool handlers can call `request_cancellation_status(ctx)` or
+`request_cancellation_requested(ctx)` and return promptly. The status is
+`.None`, `.Cancelled`, or `.Deadline_Exceeded`; a zero `deadline` disables the
+deadline check. Dispatch checks before invocation and again after the handler:
+a pre-cancelled or expired call skips the handler, and a successful handler
+result is replaced by a typed cancelled or timeout result if cancellation was
+requested while it ran. An existing handler error is preserved. This is
+cooperative cancellation, not forced thread termination.
+
+The in-memory `dispatch` function returns the resulting response to the host.
+The synchronous stdio adapter suppresses the final response when the status is
+`.Cancelled`, while still allowing a deadline/timeout error response. A host
+worker must apply the same output policy required by its transport. Incoming
+`notifications/cancelled` messages only emit the observer event in core
+`dispatch`; the host routes their top-level `params.requestId` to the appropriate
+token. Other transports can use `cancellation_request_id(raw, allocator)`; string
+IDs borrow from that allocator. Hosts that handle a notification themselves must
+forward it to `dispatch` if they want its core observer events.
+
+### Progress
+
+`Request_Context.progress` is an optional synchronous callback with this shape:
+
+```odin
+Progress_Callback :: #type proc(
+    user_data: rawptr,
+    token: string,
+    current: i64,
+    total: i64,
+    message: string,
+)
+```
+
+Set `progress_user_data` alongside the callback. Handlers report with
+`report_progress(ctx, current, total, message)`. It is a no-op when the callback
+or token is absent. Legacy requests use `_meta.progressToken`; modern requests
+use `_meta['io.modelcontextprotocol/progressToken']`. String, integer, and
+floating-point tokens are accepted and numeric tokens are converted to strings
+in the request allocator. Token and callback payloads are borrowed only for the
+callback; copy them if the host retains them.
+
+`build_progress_notification(token, current, total, message, allocator)` builds
+the standard `notifications/progress` JSON-RPC message. `serve_stdio` installs a
+callback that writes this notification automatically. Host workers can install
+their own callback and use `write_string_message` or another transport, with
+output synchronization owned by the host.
+
+### Host workers and split stdio
+
+`dispatch` is already the execution seam: a host may call it on any worker with
+a distinct request arena and `Request_Context`. For stdio,
+`serve_stdio_with_callback(server, callback, user_data)` separates bounded frame
+reading from execution. It creates no workers and performs no dispatch or
+response writes. The callback receives a `Stdio_Message` whose `kind` is one of
+`.Request`, `.Notification`, `.Cancellation`, `.Invalid`, or `.Too_Large`.
+Cancellation messages include `cancellation_id` and `has_cancellation_id` from
+the standard top-level `requestId`; `request_id_equal` helps route numeric and
+string IDs without conflating their JSON types.
+
+The callback's `raw` bytes, method, and parsed IDs are borrowed only until it
+returns. Copy anything needed by an asynchronous worker before returning.
+`.Invalid` retains the raw frame so the host can dispatch it for a parse error;
+`.Too_Large` has no raw bytes and lets the host choose and synchronize its error
+response. Blank frames are skipped. The host owns the active-request map,
+worker lifecycle, cancellation routing, stdout serialization, and server
+teardown. See `examples/04_async_cancel/main.odin` for a complete host-thread
+example and `examples/05_progress_stdio/main.odin` for synchronous progress.
+
 ## API
 
 ### Lifecycle
@@ -114,6 +203,7 @@ register_resource(s: ^Server, res: Resource_Def) -> Registration_Error
 register_prompt(s: ^Server, p: Prompt_Def) -> Registration_Error
 dispatch(s: ^Server, request_bytes: []u8, ctx: ^Request_Context) -> (string, Dispatch_Status)
 serve_stdio(s: ^Server)
+serve_stdio_with_callback(s: ^Server, callback: Stdio_Message_Callback, user_data: rawptr)
 
 // Legacy compatibility lifecycle:
 server_init(s: ^MCPServer, name: string, version: string)
@@ -278,6 +368,9 @@ dependency.
 | Parsed request values and response | Allocated from `ctx.allocator` and owned by the host. The host releases the request arena after consuming the response. |
 | Handler result strings and slices | Must remain valid through serialization. Allocate them with the handler's request allocator (or use static storage); do not return stack-backed slices. |
 | Observer, callback user data, and context user data | Borrowed host state; the host controls its lifetime and synchronization. |
+| Cancellation tokens | Host-owned and kept alive until all users finish. The flag is atomic; the token object itself must not be copied while shared. |
+| Progress callbacks and tokens | Callback and user data are host-owned. Request-derived token strings are valid during dispatch/callback only; numeric tokens are formatted in the request allocator. |
+| Split stdio messages | Raw frames and parsed fields are borrowed only for the callback. Asynchronous hosts copy them into worker-owned memory before returning. |
 
 An explicit `Server` must not be copied after `init`: its arena allocator points
 into the server value. Call `destroy` before reinitializing a server. `destroy`
@@ -287,8 +380,10 @@ registration remains borrowed and unchanged.
 `dispatch` temporarily uses `ctx.allocator` as the calling thread's temporary
 allocator and restores the previous allocator before returning. The synchronous
 stdio adapter uses `context.temp_allocator` and releases it after each message.
-Long-lived host state should be allocated independently and passed through
-`user_context`, `Tool.user_data`, or `Request_Context` fields.
+In callback mode, frame-classification allocations are likewise released after
+the callback; workers must use their own arenas for retained requests and
+responses. Long-lived host state should be allocated independently and passed
+through `user_context`, `Tool.user_data`, or `Request_Context` fields.
 
 ## Thread safety and execution
 
@@ -302,10 +397,12 @@ synchronization and must not race dispatch. A `Request_Context` is mutable
 dispatch state and must not be shared by concurrent calls.
 
 `serve_stdio` and `server_run` block the calling thread until EOF or an
-unrecoverable I/O error; teardown remains with the host. Cancellation
-notifications currently produce only an observer event. Cooperative
-cancellation, deadlines, progress, and host-controlled asynchronous execution
-are reserved for the execution-control PR.
+unrecoverable I/O error; teardown remains with the host. `serve_stdio_with_callback`
+returns after EOF and leaves all worker and output synchronization to the host.
+Cancellation tokens are atomic, but request contexts, progress callbacks, and
+handler user data still require the synchronization described above. Hosts must
+join workers before destroying their arenas, tokens, callback state, or server.
+The library itself never starts a worker or active-request registry.
 
 ---
 
@@ -358,8 +455,11 @@ string are borrowed configuration and must remain valid while the server is in
 use; explicit `init` copies them into the server arena. Nil or empty
 `supported_versions` selects the default modern + legacy pair. Lists retain
 registration order. `notifications/cancelled` is recognized without a response;
-cooperative cancellation and progress delivery are planned for the execution
-control PR.
+core dispatch emits its observer event, while the split adapter exposes the
+standard top-level `requestId` for host routing to a cancellation token.
+Progress tokens are read from legacy `progressToken` or modern
+`io.modelcontextprotocol/progressToken` metadata, and adapters or hosts emit
+`notifications/progress` using the same token.
 
 Each JSON-RPC message is UTF-8 JSON on one line followed by `\n`, as required by
 the MCP stdio transport. The server accepts `notifications/initialized` and
@@ -369,8 +469,9 @@ Robustness limits:
 
 - One message may be at most `MCPServer.max_message_bytes` bytes (default
   `DEFAULT_MAX_MESSAGE_BYTES` = 4 MiB). Longer lines are discarded up to the
-  next newline and answered with a JSON-RPC `-32600` error; the server keeps
-  running.
+  next newline. The synchronous adapter answers with JSON-RPC `-32600`; split
+  mode delivers `.Too_Large` so the host can produce a synchronized response.
+  The server keeps running.
 - Blank and whitespace-only lines are skipped.
 - Fractional JSON-RPC number ids are echoed back unchanged (never truncated).
 
@@ -386,9 +487,13 @@ odin test mcp
 odin build examples/01_basic_stdio -out:build/example
 odin build examples/02_in_memory -out:build/in_memory
 odin build examples/03_structured_stdio -out:build/structured_stdio
+odin build examples/04_async_cancel -out:build/async_cancel
+odin build examples/05_progress_stdio -out:build/progress_stdio
 build/in_memory
 python3 tests/stdio_smoke.py build/example
 python3 tests/structured_stdio_smoke.py build/structured_stdio
+python3 tests/async_stdio.py build/async_cancel
+python3 tests/progress_stdio.py build/progress_stdio
 python3 tests/protocol_transcripts.py build/example
 ```
 

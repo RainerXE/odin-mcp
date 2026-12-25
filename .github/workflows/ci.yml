@@ -38,6 +38,8 @@ jobs:
           odin build examples/01_basic_stdio -out:build/example
           odin build examples/02_in_memory -out:build/in_memory
           odin build examples/03_structured_stdio -out:build/structured_stdio
+          odin build examples/04_async_cancel -out:build/async_cancel
+          odin build examples/05_progress_stdio -out:build/progress_stdio
 
       - name: Run in-memory example
         run: build/in_memory
@@ -47,6 +49,12 @@ jobs:
 
       - name: Structured stdio smoke test
         run: python3 tests/structured_stdio_smoke.py build/structured_stdio
+
+      - name: Async stdio cancellation and progress test
+        run: python3 tests/async_stdio.py build/async_cancel
+
+      - name: Synchronous stdio progress test
+        run: python3 tests/progress_stdio.py build/progress_stdio
 
       - name: Protocol transcript tests
         run: python3 tests/protocol_transcripts.py build/example

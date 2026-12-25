@@ -17,6 +17,14 @@ dispatch :: proc(s: ^Server, request_bytes: []u8, ctx: ^Request_Context) -> (res
 	context.temp_allocator = ctx.allocator
 	defer context.temp_allocator = previous_temp
 
+	// Request-derived values never leak into a later use of a host context.
+	// Cancellation, deadline, and callback inputs remain host-owned settings.
+	ctx.request_id = {}
+	ctx.protocol = .Legacy
+	ctx.protocol_version = ""
+	ctx.meta = {}
+	ctx.progress_token = ""
+	ctx.tool_user_data = nil
 	ctx.raw_request = string(request_bytes)
 	if ctx.server_user_data == nil { ctx.server_user_data = s.user_context }
 

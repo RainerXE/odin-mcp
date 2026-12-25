@@ -1,10 +1,18 @@
 # odin-mcp
 
-A minimal, dependency-free [Model Context Protocol](https://modelcontextprotocol.io) server library for the [Odin programming language](https://odin-lang.org).
+An embeddable, dependency-free [Model Context Protocol](https://modelcontextprotocol.io) library for the [Odin programming language](https://odin-lang.org). It handles protocol messages, tool/resource/prompt registration, validation, and dispatch while the host application retains control of transport, execution, memory, and lifecycle.
 
-Lets any Odin program expose tools, resources, and prompts to Claude Code, Claude Desktop, and other MCP clients over stdio in fewer than 40 lines of code.
+Supports legacy `2025-11-25` initialization and modern `2026-07-28` per-request semantics in the same process, without process-wide protocol selection.
 
 > **Package layout:** import `mcp/`. The `.odin` files in the repository root are the deprecated v1 package and will be removed in a future breaking release.
+
+## Highlights
+
+- **Embeddable dispatch** — explicit `init`, registration, and `dispatch` APIs; no mandatory background threads, network listeners, event loops, singletons, or external services.
+- **Dual-era protocol** — legacy `initialize` and modern `server/discover`, namespaced metadata, `resultType`, and configurable cache hints.
+- **Structured results** — `structuredContent`, `outputSchema`, tool annotations, opt-in input validation, and typed errors.
+- **Cooperative execution** — cancellation tokens, deadlines, progress callbacks, and host-controlled workers.
+- **Optional extensions** — multi round-trip requests (MRTR), host-backed Tasks, and host-driven subscriptions.
 
 ---
 
